@@ -535,3 +535,57 @@ class TestStrictRecompression:
         after = len(mapping["image_test.jpg"])
         assert after <= before
         assert mapping["image_test.jpg"][:3] == b"\xff\xd8\xff"
+
+    def test_needs_strict_by_new_thresholds(self):
+        # 超过 120 张图片或超过 14 MB 即触发严格压缩
+        self.processor.processed_images = [
+            (f"image_{i}.jpg", b"x" * 1000) for i in range(121)
+        ]
+        assert self.processor.needs_strict_compression() is True
+
+        self.processor.processed_images = [
+            ("image_big.jpg", b"x" * (15 * 1024 * 1024))
+        ]
+        assert self.processor.needs_strict_compression() is True
+
+    def test_compress_image_multi_step_resize_respects_max_size_kb(self):
+        import random
+        rng = random.Random(42)
+        img = Image.new("RGB", (800, 1200))
+        pixels = img.load()
+        for x in range(0, 800, 2):
+            for y in range(0, 1200, 2):
+                pixels[x, y] = (
+                    rng.randint(0, 255),
+                    rng.randint(0, 255),
+                    rng.randint(0, 255),
+                )
+        data = self.processor._compress_image(img, max_size_kb=25, jpeg_quality=85)
+        assert data[:3] == b"\xff\xd8\xff"
+        assert len(data) / 1024 <= 25
+
+    def test_recompress_all_strict_progressive_tiers_meet_target(self):
+        import random
+        rng = random.Random(7)
+        images = []
+        for idx in range(3):
+            img = Image.new("RGB", (800, 1000))
+            pixels = img.load()
+            for x in range(0, 800, 3):
+                for y in range(0, 1000, 3):
+                    pixels[x, y] = (
+                        rng.randint(0, 255),
+                        rng.randint(0, 255),
+                        rng.randint(0, 255),
+                    )
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            images.append((f"image_{idx}.jpg", buf.getvalue()))
+
+        self.processor.processed_images = images
+        before_mb = self.processor.get_total_size_mb()
+        target_mb = 0.08  # 80 KB total across 3 noisy images -> forces tier 2/3
+        mapping = self.processor.recompress_all_strict(target_total_mb=target_mb)
+        after_mb = sum(len(v) for v in mapping.values()) / (1024 * 1024)
+        assert after_mb < before_mb
+        assert after_mb <= target_mb

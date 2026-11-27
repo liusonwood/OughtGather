@@ -130,3 +130,20 @@ def test_fetch_bing_wallpaper_handles_missing_images_and_errors():
         assert REAL_FETCH_BING_WALLPAPER(generator) is None
     with patch("src.epub.cover.create_safe_client", side_effect=RuntimeError("network")):
         assert REAL_FETCH_BING_WALLPAPER(generator) is None
+
+
+def test_image_to_bytes_caps_cover_size():
+    import random
+    rng = random.Random(99)
+    generator = CoverGenerator(TitleConfig(text="Daily", img=""))
+    img = Image.new("RGB", (CoverGenerator.WIDTH, CoverGenerator.HEIGHT))
+    pixels = img.load()
+    for x in range(0, CoverGenerator.WIDTH, 3):
+        for y in range(0, CoverGenerator.HEIGHT, 3):
+            pixels[x, y] = (
+                rng.randint(0, 255),
+                rng.randint(0, 255),
+                rng.randint(0, 255),
+            )
+    data = generator._image_to_bytes(img)
+    assert len(data) / 1024 <= CoverGenerator.MAX_SIZE_KB

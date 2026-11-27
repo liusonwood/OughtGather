@@ -26,6 +26,9 @@ class EPUBGenerator:
     """EPUB 生成器"""
 
     MAX_IMAGES_PER_RUN = 400
+    # Gmail 等主流 SMTP 服务端限制总邮件 <= 25 MB，Base64 编码约膨胀 37%，
+    # 因此 EPUB 原始文件上限设为 17.0 MiB（编码后约 24.4 MB，安全低于 25 MB）。
+    EMAIL_MAX_MB = 17.0
 
     def __init__(self, config: Config):
         """
@@ -1148,16 +1151,21 @@ pre code {
         # 保存
         epub.write_epub(output_path, book, {})
 
-        # 检查文件大小
+        # 若整本 EPUB 仍超过邮件发送安全上限，则对内置 JPEG 图片执行兜底再压缩并重写
+        target_bytes = int(self.EMAIL_MAX_MB * 1024 * 1024)
         file_size = os.path.getsize(output_path)
+        if file_size > target_bytes:
+            file_size = self._shrink_book_to_fit(book, output_path, target_bytes)
+
+        # 检查文件大小
         file_size_mb = file_size / (1024 * 1024)
 
         self.logger.info(f"EPUB file size: {file_size_mb:.2f} MB")
 
-        if file_size_mb > 30:
+        if file_size_mb > self.EMAIL_MAX_MB:
             self.logger.warning(
-                f"EPUB file size {file_size_mb:.2f} MB exceeds 30MB soft limit "
-                f"(Kindle email delivery may fail)."
+                f"EPUB file size {file_size_mb:.2f} MB exceeds {self.EMAIL_MAX_MB:.1f} MB "
+                f"email delivery target (MIME Base64 encoding adds ~37%, risking rejection by 25 MB SMTP limits)."
             )
         if file_size_mb > 50:
             self.logger.error(
@@ -1165,3 +1173,75 @@ pre code {
             )
 
         return output_path
+
+    def _shrink_book_to_fit(
+        self, book: epub.EpubBook, output_path: str, target_bytes: int
+    ) -> int:
+        """当生成的 EPUB 超过目标体积时，对书内 JPEG 图片进行渐进压缩并重写文件。"""
+        current_size = os.path.getsize(output_path)
+        image_items = [
+            item
+            for item in book.get_items()
+            if getattr(item, "media_type", "") == "image/jpeg"
+            and isinstance(getattr(item, "content", None), (bytes, bytearray))
+        ]
+        if not image_items:
+            return current_size
+
+        # 优先压缩正文图片，必要时再纳入封面图
+        article_images = [
+            item for item in image_items if item.file_name != "cover.jpg"
+        ]
+        cover_images = [
+            item for item in image_items if item.file_name == "cover.jpg"
+        ]
+        ordered_items = article_images + cover_images
+
+        current_images_bytes = sum(len(item.content) for item in ordered_items)
+        # 预留 256 KB 缓冲，避免 ZIP 头和元数据波动导致压线超限
+        excess_bytes = (current_size - target_bytes) + 256 * 1024
+        target_images_bytes = max(0, current_images_bytes - excess_bytes)
+
+        if current_images_bytes <= 0 or target_images_bytes >= current_images_bytes:
+            return current_size
+
+        count = max(len(ordered_items), 1)
+        budget_kb = max(10, int((target_images_bytes / 1024) / count))
+        tiers = [
+            (640, 960, max(15, min(90, budget_kb)), 45),
+            (480, 720, max(10, min(45, budget_kb)), 35),
+            (360, 540, max(8, min(25, budget_kb)), 25),
+        ]
+
+        self.logger.warning(
+            f"EPUB size ({current_size / (1024 * 1024):.2f} MB) exceeds {target_bytes / (1024 * 1024):.1f} MB "
+            f"email target; applying post-build image compaction..."
+        )
+
+        for tier_idx, (max_w, max_h, max_kb, quality) in enumerate(tiers, start=1):
+            for item in ordered_items:
+                if (len(item.content) / 1024) <= max_kb:
+                    continue
+                try:
+                    item.content = self.image_processor.recompress_jpeg_bytes(
+                        bytes(item.content),
+                        max_width=max_w,
+                        max_height=max_h,
+                        max_size_kb=max_kb,
+                        jpeg_quality=quality,
+                    )
+                except Exception as e:
+                    self.logger.warning(
+                        f"Post-build compaction failed for {item.file_name}: {e}"
+                    )
+
+            epub.write_epub(output_path, book, {})
+            current_size = os.path.getsize(output_path)
+            self.logger.info(
+                f"Post-build compaction tier {tier_idx}: EPUB size is now "
+                f"{current_size / (1024 * 1024):.2f} MB"
+            )
+            if current_size <= target_bytes:
+                break
+
+        return current_size

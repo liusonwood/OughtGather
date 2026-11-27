@@ -26,6 +26,7 @@ class CoverGenerator:
     # 封面尺寸（3:4，匹配 Kindle 屏幕比例）
     WIDTH = 1440
     HEIGHT = 1920
+    MAX_SIZE_KB = 450  # 封面图片大小上限，避免占用过多邮件附件配额
 
     def __init__(self, title_config: TitleConfig, locale: str = None):
         """
@@ -411,7 +412,7 @@ class CoverGenerator:
 
     def _image_to_bytes(self, img: Image.Image) -> bytes:
         """
-        将图片转换为字节
+        将图片转换为字节，并控制体积在 MAX_SIZE_KB 以内
 
         Args:
             img: PIL Image 对象
@@ -419,6 +420,22 @@ class CoverGenerator:
         Returns:
             bytes: 图片数据
         """
-        buffer = io.BytesIO()
-        img.save(buffer, format='JPEG', quality=90, optimize=True)
-        return buffer.getvalue()
+        data = b""
+        for quality in (85, 75, 65, 55, 45, 35, 25):
+            buffer = io.BytesIO()
+            img.save(buffer, format='JPEG', quality=quality, optimize=True)
+            data = buffer.getvalue()
+            if len(data) / 1024 <= self.MAX_SIZE_KB:
+                return data
+
+        current = img
+        for _ in range(3):
+            new_w = max(1, int(current.width * 0.8))
+            new_h = max(1, int(current.height * 0.8))
+            current = current.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            current.save(buffer, format='JPEG', quality=45, optimize=True)
+            data = buffer.getvalue()
+            if len(data) / 1024 <= self.MAX_SIZE_KB:
+                return data
+        return data

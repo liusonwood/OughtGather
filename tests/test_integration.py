@@ -670,3 +670,49 @@ class TestEpubcheckValidation:
             )
         finally:
             os.remove(epub_path)
+
+
+def test_save_book_shrinks_oversized_epub_to_email_target(tmp_path, monkeypatch):
+    """当生成后的 EPUB 超过 EMAIL_MAX_MB 时，_save_book 应自动压缩内嵌图片并控制在上限以内。"""
+    import io
+    import random
+    from PIL import Image
+    from ebooklib import epub
+
+    monkeypatch.chdir(tmp_path)
+    config = _parse_config({
+        "title": {"text": "Size Limit Test", "img": ""},
+        "body": [{"type": "rss", "src": "https://example.com/rss"}],
+    })
+    generator = EPUBGenerator(config)
+    monkeypatch.setattr(generator, "EMAIL_MAX_MB", 0.05)  # ~51 KB target
+
+    book = epub.EpubBook()
+    book.set_identifier("size-test-id")
+    book.set_title("Size Limit Test")
+    book.set_language("en")
+
+    rng = random.Random(123)
+    img = Image.new("RGB", (800, 1000))
+    pixels = img.load()
+    for x in range(0, 800, 3):
+        for y in range(0, 1000, 3):
+            pixels[x, y] = (rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    initial_size = len(buf.getvalue())
+    assert initial_size > 0.05 * 1024 * 1024
+
+    book.add_item(epub.EpubItem(
+        uid="img_0", file_name="images/image_0.jpg", media_type="image/jpeg", content=buf.getvalue()
+    ))
+    ch = epub.EpubHtml(title="C1", file_name="chapter_0.xhtml")
+    ch.content = '<p>Image <img src="images/image_0.jpg"/></p>'
+    book.add_item(ch)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = [ch]
+
+    output_path = generator._save_book(book)
+    assert os.path.exists(output_path)
+    assert os.path.getsize(output_path) <= int(0.05 * 1024 * 1024)

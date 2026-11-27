@@ -39,6 +39,19 @@ class SMTPSender:
                 self.logger.error(f"EPUB file not found: {epub_path}")
                 return False
 
+            file_size_bytes = os.path.getsize(epub_path)
+            file_size_mb = file_size_bytes / (1024 * 1024)
+            estimated_mime_mb = (file_size_bytes * 1.37) / (1024 * 1024)
+            self.logger.info(
+                f"Preparing email attachment: {file_size_mb:.2f} MB "
+                f"(estimated MIME message ~{estimated_mime_mb:.2f} MB)"
+            )
+            if estimated_mime_mb > 24.5:
+                self.logger.warning(
+                    f"Estimated MIME size (~{estimated_mime_mb:.2f} MB) approaches or exceeds "
+                    f"25 MB limit of common SMTP servers (e.g. Gmail)."
+                )
+
             # 构造邮件主题
             if not subject:
                 filename = os.path.basename(epub_path)
@@ -72,6 +85,16 @@ class SMTPSender:
             self.logger.info(f"EPUB sent successfully to {self.config['kindle_email']}")
             return True
 
+        except smtplib.SMTPDataError as e:
+            err_msg = str(e)
+            if "552" in err_msg or "5.3.4" in err_msg or "size" in err_msg.lower():
+                self.logger.error(
+                    f"SMTP server rejected message due to size limit "
+                    f"(file: {os.path.getsize(epub_path) / (1024 * 1024):.2f} MB): {e}"
+                )
+            else:
+                self.logger.error(f"Failed to send EPUB: {e}")
+            return False
         except Exception as e:
             self.logger.error(f"Failed to send EPUB: {e}")
             return False

@@ -79,3 +79,26 @@ def test_send_epub_failure(mock_get_config, smtp_config, tmp_path):
         result = sender.send_epub(str(epub_file))
         
         assert result is False
+
+
+@patch("src.mailer.smtp_sender.get_smtp_config")
+def test_send_epub_logs_size_limit_error_on_552(mock_get_config, smtp_config, tmp_path):
+    import smtplib
+    mock_get_config.return_value = smtp_config
+
+    epub_file = tmp_path / "oversized.epub"
+    epub_file.write_bytes(b"x" * 1024)
+
+    sender = SMTPSender()
+    with patch("smtplib.SMTP") as mock_smtp:
+        mock_server = MagicMock()
+        mock_server.send_message.side_effect = smtplib.SMTPDataError(
+            552, b"5.3.4 Your message exceeded Google's message size limits"
+        )
+        mock_smtp.return_value.__enter__.return_value = mock_server
+
+        with patch.object(sender.logger, "error") as mock_error:
+            result = sender.send_epub(str(epub_file))
+
+        assert result is False
+        assert any("size limit" in str(call).lower() for call in mock_error.call_args_list)

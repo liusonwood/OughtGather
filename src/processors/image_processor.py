@@ -54,15 +54,17 @@ class ImageProcessor:
     MIN_HEIGHT = 120  # 最小高度
 
     # --- 严格压缩模式（体积/数量超限时自动启用）---
-    STRICT_MAX_SIZE_KB = 180
+    STRICT_MAX_SIZE_KB = 150
     STRICT_MAX_WIDTH = 800
     STRICT_MAX_HEIGHT = 1200
     STRICT_JPEG_QUALITY = 55
 
     # 触发严格压缩的阈值
-    # 图片总大小超过该值（MB）或数量超过该值 → 自动严格压缩
-    TRIGGER_TOTAL_MB = 25.0
-    TRIGGER_IMAGE_COUNT = 150
+    # Gmail 等常见 SMTP 限制总邮件 <= 25 MB；Base64 编码约膨胀 37%，
+    # 因此 EPUB 裸文件需控制在 ~17 MB 以内，图片总体积预算约为 14 MB。
+    TRIGGER_TOTAL_MB = 14.0
+    TRIGGER_IMAGE_COUNT = 120
+    TARGET_TOTAL_MB = 14.0
 
     def __init__(self):
         """初始化图片处理器"""
@@ -326,16 +328,56 @@ class ImageProcessor:
             # 降低质量
             quality -= 5
 
-        # 如果仍然太大，进一步降低尺寸
+        # 如果仍然太大，逐步缩小尺寸直至满足要求（设置最小边长和迭代上限）
         self.logger.warning("Image still too large after quality reduction, resizing further")
-        width, height = img.size
-        new_size = (int(width * 0.7), int(height * 0.7))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
+        for _ in range(4):
+            width, height = img.size
+            new_width = max(1, int(width * 0.7))
+            new_height = max(1, int(height * 0.7))
+            if new_width < 64 or new_height < 64:
+                break
+            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
-        buffer = io.BytesIO()
-        # 维持在 25 左右画质，避免反弹回 40 导致体积再次超标
-        img.save(buffer, format='JPEG', quality=max(quality, 25), optimize=True)
-        return buffer.getvalue()
+            buffer = io.BytesIO()
+            img.save(buffer, format='JPEG', quality=25, optimize=True)
+            data = buffer.getvalue()
+            if len(data) / 1024 <= max_size_kb:
+                return data
+
+        return data
+
+    def recompress_jpeg_bytes(
+        self,
+        data: bytes,
+        max_width: int,
+        max_height: int,
+        max_size_kb: int,
+        jpeg_quality: int,
+    ) -> bytes:
+        """
+        基于现有 JPEG 字节数据进行缩放与再压缩。
+
+        Args:
+            data: 原始图片字节
+            max_width: 最大宽度
+            max_height: 最大高度
+            max_size_kb: 目标单图上限（KB）
+            jpeg_quality: 起始 JPEG 质量
+
+        Returns:
+            bytes: 再压缩后的 JPEG 字节（若未变小则保留原图字节）
+        """
+        img = Image.open(io.BytesIO(data))
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+
+        img = self._resize_image(img, max_width=max_width, max_height=max_height)
+        new_data = self._compress_image(
+            img,
+            max_size_kb=max_size_kb,
+            jpeg_quality=jpeg_quality,
+        )
+        return new_data if len(new_data) <= len(data) else data
 
     def needs_strict_compression(self) -> bool:
         """图片总大小或数量超限时返回 True"""
@@ -347,47 +389,70 @@ class ImageProcessor:
             or count > self.TRIGGER_IMAGE_COUNT
         )
 
-    def recompress_all_strict(self) -> dict:
+    def recompress_all_strict(self, target_total_mb: Optional[float] = None) -> dict:
         """
-        用严格参数重新压缩所有已处理图片。
+        用严格参数渐进式重新压缩已处理图片，确保总大小尽量控制在目标上限内。
         不重新下载，直接基于现有 JPEG 再压。
+
+        Args:
+            target_total_mb: 目标图片总大小上限（MB），默认使用 TARGET_TOTAL_MB
 
         Returns:
             dict: {filename: new_bytes}，便于调用方更新引用
         """
+        target_mb = self.TARGET_TOTAL_MB if target_total_mb is None else target_total_mb
         mapping = {}
         with self._lock:
-            new_list = []
-            for filename, data in self.processed_images:
-                try:
-                    img = Image.open(io.BytesIO(data))
-                    if img.mode != 'RGB':
-                        img = img.convert('RGB')
+            current_list = list(self.processed_images)
+            count = max(len(current_list), 1)
+            budget_kb_t2 = max(15, min(80, int((target_mb * 1024 * 0.9) / count)))
+            budget_kb_t3 = max(10, min(40, int((target_mb * 1024 * 0.85) / count)))
 
-                    img = self._resize_image(
-                        img,
-                        max_width=self.STRICT_MAX_WIDTH,
-                        max_height=self.STRICT_MAX_HEIGHT,
-                    )
-                    new_data = self._compress_image(
-                        img,
-                        max_size_kb=self.STRICT_MAX_SIZE_KB,
-                        jpeg_quality=self.STRICT_JPEG_QUALITY,
-                    )
-                    new_list.append((filename, new_data))
-                    mapping[filename] = new_data
+            tiers = [
+                (self.STRICT_MAX_WIDTH, self.STRICT_MAX_HEIGHT, self.STRICT_MAX_SIZE_KB, self.STRICT_JPEG_QUALITY, False),
+                (640, 960, budget_kb_t2, 45, True),
+                (480, 720, budget_kb_t3, 35, True),
+            ]
 
-                    old_kb = len(data) / 1024
-                    new_kb = len(new_data) / 1024
-                    self.logger.info(
-                        f"Strict recompress {filename}: {old_kb:.1f}KB → {new_kb:.1f}KB"
-                    )
-                except Exception as e:
-                    self.logger.error(f"Strict recompress failed for {filename}: {e}")
-                    new_list.append((filename, data))  # 失败则保留原图
-                    mapping[filename] = data
+            for tier_idx, (max_w, max_h, max_kb, quality, skip_small) in enumerate(tiers, start=1):
+                new_list = []
+                for filename, data in current_list:
+                    if skip_small and (len(data) / 1024) <= max_kb:
+                        new_list.append((filename, data))
+                        mapping[filename] = data
+                        continue
+                    try:
+                        new_data = self.recompress_jpeg_bytes(
+                            data,
+                            max_width=max_w,
+                            max_height=max_h,
+                            max_size_kb=max_kb,
+                            jpeg_quality=quality,
+                        )
+                        new_list.append((filename, new_data))
+                        mapping[filename] = new_data
 
-            self.processed_images = new_list
+                        old_kb = len(data) / 1024
+                        new_kb = len(new_data) / 1024
+                        if new_kb < old_kb:
+                            self.logger.info(
+                                f"Strict recompress (tier {tier_idx}) {filename}: {old_kb:.1f}KB → {new_kb:.1f}KB"
+                            )
+                    except Exception as e:
+                        self.logger.error(f"Strict recompress failed for {filename}: {e}")
+                        new_list.append((filename, data))
+                        mapping[filename] = data
+
+                current_list = new_list
+                self.processed_images = current_list
+                current_total_mb = sum(len(d) for _, d in current_list) / (1024 * 1024)
+                if current_total_mb <= target_mb:
+                    break
+                if tier_idx < len(tiers):
+                    self.logger.warning(
+                        f"Total images size ({current_total_mb:.2f} MB) still exceeds target "
+                        f"({target_mb:.2f} MB) after tier {tier_idx}; applying tighter compression..."
+                    )
 
         self.logger.info(
             f"Strict recompression done. Total images size: {self.get_total_size_mb():.2f} MB"
